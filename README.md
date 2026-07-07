@@ -196,10 +196,4 @@ docker service logs -f nextcloud_cron
 
 **LDAP TLS failures**: check CA path in `config/ldap.tls.conf` and certificate in `certs/`.
 
-## License
 
-MIT — see [LICENSE](LICENSE).
-
-## Security
-
-See [SECURITY.md](SECURITY.md).
