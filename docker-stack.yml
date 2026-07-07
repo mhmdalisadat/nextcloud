@@ -1,0 +1,149 @@
+version: "3.8"
+
+x-app-common: &app-common
+  image: ${NEXTCLOUD_IMAGE:-nextcloud:34-apache}
+  networks:
+    - net
+  deploy:
+    replicas: 1
+    restart_policy:
+      condition: on-failure
+      delay: 5s
+      max_attempts: 3
+
+services:
+  db:
+    image: ${POSTGRES_IMAGE:-postgres:17}
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nextcloud}
+      POSTGRES_USER: ${POSTGRES_USER:-nextcloud}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    secrets:
+      - postgres_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - net
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+      resources:
+        reservations:
+          memory: ${POSTGRES_MEMORY_RESERVATION:-256M}
+        limits:
+          memory: ${POSTGRES_MEMORY_LIMIT:-2G}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nextcloud} -d ${POSTGRES_DB:-nextcloud}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:8.0.0}
+    command:
+      - sh
+      - -c
+      - redis-server --appendonly yes --requirepass "$$(cat /run/secrets/redis_password)"
+    secrets:
+      - redis_password
+    volumes:
+      - redisdata:/data
+    networks:
+      - net
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+      resources:
+        reservations:
+          memory: ${REDIS_MEMORY_RESERVATION:-64M}
+        limits:
+          memory: ${REDIS_MEMORY_LIMIT:-512M}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - redis-cli -a "$$(cat /run/secrets/redis_password)" ping | grep -q PONG
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  app:
+    <<: *app-common
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_DB: ${POSTGRES_DB:-nextcloud}
+      POSTGRES_USER: ${POSTGRES_USER:-nextcloud}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      NEXTCLOUD_ADMIN_USER: ${NEXTCLOUD_ADMIN_USER:-admin}
+      NEXTCLOUD_ADMIN_PASSWORD_FILE: /run/secrets/nextcloud_admin_password
+      NEXTCLOUD_TRUSTED_DOMAINS: ${NEXTCLOUD_TRUSTED_DOMAINS:-localhost}
+      OVERWRITEHOST: ${NEXTCLOUD_OVERWRITEHOST:-}
+      OVERWRITEPROTOCOL: ${NEXTCLOUD_OVERWRITEPROTOCOL:-https}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-10.0.0.0/8 172.16.0.0/12 192.168.0.0/16}
+      APACHE_BODY_LIMIT: ${APACHE_BODY_LIMIT:-0}
+    secrets:
+      - postgres_password
+      - nextcloud_admin_password
+    volumes:
+      - ncdata:/var/www/html
+    configs:
+      - source: redis_session_ini
+        target: /usr/local/etc/php/conf.d/redis-session.ini
+        mode: 0444
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+      resources:
+        reservations:
+          memory: ${NEXTCLOUD_MEMORY_RESERVATION:-512M}
+        limits:
+          memory: ${NEXTCLOUD_MEMORY_LIMIT:-4G}
+
+  cron:
+    <<: *app-common
+    entrypoint: /cron.sh
+    volumes:
+      - ncdata:/var/www/html
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+
+configs:
+  redis_session_ini:
+    external: true
+    name: ${REDIS_SESSION_CONFIG:-nextcloud_redis_session_ini}
+
+secrets:
+  postgres_password:
+    external: true
+    name: ${POSTGRES_PASSWORD_SECRET:-nextcloud_postgres_password}
+  redis_password:
+    external: true
+    name: ${REDIS_PASSWORD_SECRET:-nextcloud_redis_password}
+  nextcloud_admin_password:
+    external: true
+    name: ${NEXTCLOUD_ADMIN_PASSWORD_SECRET:-nextcloud_admin_password}
+
+volumes:
+  pgdata:
+  redisdata:
+  ncdata:
+
+networks:
+  net:
+    driver: overlay
+    attachable: true

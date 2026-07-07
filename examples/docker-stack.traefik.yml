@@ -1,0 +1,178 @@
+version: "3.8"
+
+x-app-common: &app-common
+  image: ${NEXTCLOUD_IMAGE:-nextcloud:34-apache}
+  networks:
+    - net
+    - traefik-net
+  deploy:
+    replicas: 1
+    restart_policy:
+      condition: on-failure
+      delay: 5s
+      max_attempts: 3
+
+services:
+  db:
+    image: ${POSTGRES_IMAGE:-postgres:17}
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nextcloud}
+      POSTGRES_USER: ${POSTGRES_USER:-nextcloud}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    secrets:
+      - postgres_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - net
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == ${NEXTCLOUD_NODE_HOST:-nextcloud}
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nextcloud} -d ${POSTGRES_DB:-nextcloud}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:8.0.0}
+    command:
+      - sh
+      - -c
+      - redis-server --appendonly yes --requirepass "$$(cat /run/secrets/redis_password)"
+    secrets:
+      - redis_password
+    volumes:
+      - redisdata:/data
+    networks:
+      - net
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == ${NEXTCLOUD_NODE_HOST:-nextcloud}
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - redis-cli -a "$$(cat /run/secrets/redis_password)" ping | grep -q PONG
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  app:
+    <<: *app-common
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_DB: ${POSTGRES_DB:-nextcloud}
+      POSTGRES_USER: ${POSTGRES_USER:-nextcloud}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      NEXTCLOUD_ADMIN_USER: ${NEXTCLOUD_ADMIN_USER:-admin}
+      NEXTCLOUD_ADMIN_PASSWORD_FILE: /run/secrets/nextcloud_admin_password
+      NEXTCLOUD_TRUSTED_DOMAINS: ${NEXTCLOUD_TRUSTED_DOMAINS:-localhost}
+      OVERWRITEHOST: ${NEXTCLOUD_OVERWRITEHOST:-}
+      OVERWRITEPROTOCOL: ${NEXTCLOUD_OVERWRITEPROTOCOL:-https}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-10.0.0.0/8 172.16.0.0/12 192.168.0.0/16}
+      APACHE_BODY_LIMIT: ${APACHE_BODY_LIMIT:-0}
+    secrets:
+      - postgres_password
+      - nextcloud_admin_password
+    volumes:
+      - ncdata:/var/www/html
+    configs:
+      - source: redis_session_ini
+        target: /usr/local/etc/php/conf.d/redis-session.ini
+        mode: 0444
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == ${NEXTCLOUD_NODE_HOST:-nextcloud}
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+      labels:
+        - traefik.enable=true
+        - traefik.docker.network=${TRAEFIK_NETWORK:-traefik-net}
+        - traefik.http.services.${TRAEFIK_SERVICE_NAME:-nextcloud}.loadbalancer.server.port=80
+        - traefik.http.services.${TRAEFIK_SERVICE_NAME:-nextcloud}.loadbalancer.passhostheader=true
+        - traefik.http.routers.${TRAEFIK_ROUTER_NAME:-nextcloud}.rule=${TRAEFIK_ROUTER_RULE:-Host(`cloud.example.com`)}
+        - traefik.http.routers.${TRAEFIK_ROUTER_NAME:-nextcloud}.entrypoints=${TRAEFIK_ENTRYPOINT_SECURE:-websecure}
+        - traefik.http.routers.${TRAEFIK_ROUTER_NAME:-nextcloud}.tls=true
+        - traefik.http.routers.${TRAEFIK_ROUTER_NAME:-nextcloud}.service=${TRAEFIK_SERVICE_NAME:-nextcloud}
+        - traefik.http.routers.${TRAEFIK_ROUTER_NAME:-nextcloud}.middlewares=${TRAEFIK_MIDDLEWARES:-nextcloud-headers,nextcloud-dav}
+        - traefik.http.routers.${TRAEFIK_ROUTER_NAME:-nextcloud}-http.rule=${TRAEFIK_ROUTER_RULE:-Host(`cloud.example.com`)}
+        - traefik.http.routers.${TRAEFIK_ROUTER_NAME:-nextcloud}-http.entrypoints=${TRAEFIK_ENTRYPOINT_HTTP:-web}
+        - traefik.http.routers.${TRAEFIK_ROUTER_NAME:-nextcloud}-http.service=${TRAEFIK_SERVICE_NAME:-nextcloud}
+        - traefik.http.routers.${TRAEFIK_ROUTER_NAME:-nextcloud}-http.middlewares=${TRAEFIK_HTTP_MIDDLEWARES:-nextcloud-redirect}
+        - traefik.http.middlewares.nextcloud-redirect.redirectscheme.scheme=https
+        - traefik.http.middlewares.nextcloud-redirect.redirectscheme.permanent=true
+        - traefik.http.middlewares.nextcloud-dav.redirectregex.regex=^https://(.*)/\.well-known/(card|cal)dav
+        - traefik.http.middlewares.nextcloud-dav.redirectregex.replacement=https://$${1}/remote.php/dav/
+        - traefik.http.middlewares.nextcloud-dav.redirectregex.permanent=true
+        - traefik.http.middlewares.nextcloud-headers.headers.hostsProxyHeaders=X-Forwarded-Host
+        - traefik.http.middlewares.nextcloud-headers.headers.referrerPolicy=same-origin
+        - traefik.http.middlewares.nextcloud-headers.headers.stsSeconds=31536000
+        - traefik.http.middlewares.nextcloud-headers.headers.stsIncludeSubdomains=true
+        - traefik.http.middlewares.nextcloud-headers.headers.forceSTSHeader=true
+        - traefik.http.middlewares.nextcloud-headers.headers.customRequestHeaders.X-Forwarded-Proto=https
+        - traefik.http.middlewares.nextcloud-headers.headers.customRequestHeaders.X-Forwarded-Ssl=on
+
+  cron:
+    <<: *app-common
+    entrypoint: /cron.sh
+    networks:
+      - net
+    volumes:
+      - ncdata:/var/www/html
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == ${NEXTCLOUD_NODE_HOST:-nextcloud}
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+
+configs:
+  redis_session_ini:
+    external: true
+    name: ${REDIS_SESSION_CONFIG:-nextcloud_redis_session_ini}
+
+secrets:
+  postgres_password:
+    external: true
+    name: ${POSTGRES_PASSWORD_SECRET:-nextcloud_postgres_password}
+  redis_password:
+    external: true
+    name: ${REDIS_PASSWORD_SECRET:-nextcloud_redis_password}
+  nextcloud_admin_password:
+    external: true
+    name: ${NEXTCLOUD_ADMIN_PASSWORD_SECRET:-nextcloud_admin_password}
+
+volumes:
+  pgdata:
+  redisdata:
+  ncdata:
+
+networks:
+  traefik-net:
+    external: true
+    name: ${TRAEFIK_NETWORK:-traefik-net}
+  net:
+    driver: overlay
+    attachable: true

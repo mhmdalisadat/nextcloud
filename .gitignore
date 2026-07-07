@@ -1,0 +1,2 @@
+.env
+config/.redis-session.ini.rendered
